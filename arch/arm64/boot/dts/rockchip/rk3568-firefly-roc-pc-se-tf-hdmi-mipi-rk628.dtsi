@@ -4,9 +4,12 @@
  *
  */
 
-&vcc5v0_host {
-	/delete-property/ gpio;
-};
+ &vcc5v0_host {
+	gpio = <&gpio0 RK_PA6 GPIO_ACTIVE_HIGH>;
+	regulator-min-microvolt = <5000000>;
+	regulator-max-microvolt = <5000000>;
+	regulator-boot-on;
+ };
 
 &rk809_codec {
 	mic-in-line2-rk628d;
