@@ -32,4 +32,6 @@ Description:
 				being a CD-ROM.
 		nofua		Flag specifying that FUA flag
 				in SCSI WRITE(10,12)
+		forced_eject	Write any value to detach the backing file
+				even if the host has locked the medium.
 		===========	==============================================
