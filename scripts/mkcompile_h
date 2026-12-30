@@ -40,9 +40,10 @@ else
 	LINUX_COMPILE_HOST=$KBUILD_BUILD_HOST
 fi
 
-LINUX_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-LINUX_COMMIT=$(git rev-parse --short=12 HEAD)
-LINUX_COMPILE_TIME=$(date +%y%m%d%H%M)
+# With O= the parent of the object tree can be an unrelated Git checkout.
+LINUX_BRANCH=$(git -C "$srctree" rev-parse --abbrev-ref HEAD)
+LINUX_COMMIT=$(git -C "$srctree" rev-parse --short=12 HEAD)
+LINUX_COMPILE_TIME=$(date -u -d "$TIMESTAMP" +%y%m%d%H%M)
 
 XML_PATH=$(readlink -f ../.repo/manifest.xml)
 XML_NAME=${XML_PATH##*/}
