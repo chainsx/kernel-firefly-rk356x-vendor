@@ -60,3 +60,13 @@
 &rkisp_mmu {
 	status = "disabled";
 };
+
+/* The Firefly loader carved BL32 out of /memory. Mainline U-Boot
+ * passes the DRAM banks without that board-specific exclusion.
+ */
+&reserved_memory {
+	optee@8400000 {
+		reg = <0 0x08400000 0 0x01000000>;
+		no-map;
+	};
+};
