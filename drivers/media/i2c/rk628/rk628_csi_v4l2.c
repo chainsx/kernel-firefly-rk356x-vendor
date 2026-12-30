@@ -125,6 +125,7 @@ struct rk628_csi {
 	bool txphy_pwron;
 	bool enable_hdcp;
 	bool scaler_en;
+	bool full_range_rgb;
 	bool hpd_output_inverted;
 	bool avi_rcv_rdy;
 	bool vid_ints_en;
@@ -164,7 +165,7 @@ static const struct v4l2_dv_timings_cap rk628_csi_timings_cap = {
 			V4L2_DV_BT_CAP_CUSTOM)
 };
 
-static u8 edid_init_data[] = {
+static const u8 edid_init_data[] = {
 	0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
 	0x49, 0x73, 0x8D, 0x62, 0x00, 0x88, 0x88, 0x88,
 	0x08, 0x1E, 0x01, 0x03, 0x80, 0x00, 0x00, 0x78,
@@ -1013,7 +1014,7 @@ static bool rk628_csi_set_csi(struct v4l2_subdev *sd, u32 avi)
 		/* RK628D mode 2 produces full-range BT.601 for JPEG/H.264. */
 		u32 csc = SW_YUV2VYU_SWP(0) | SW_R2Y_EN(1);
 
-		if (device_property_read_bool(csi->dev, "rockchip,rgb-to-yuv-full-range"))
+		if (csi->full_range_rgb)
 			csc |= SW_R2Y_CSC_MODE(2);
 		rk628_i2c_write(csi->rk628, GRF_CSC_CTRL_CON, csc);
 	}
@@ -1197,7 +1198,8 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd)
 static void rk628_csi_initial_setup(struct v4l2_subdev *sd)
 {
 	struct rk628_csi *csi = to_csi(sd);
-	struct v4l2_subdev_edid def_edid;
+	struct v4l2_subdev_edid def_edid = {};
+	u8 edid[sizeof(edid_init_data)];
 
 	/* selete int io function */
 	rk628_i2c_write(csi->rk628, GRF_GPIO3AB_SEL_CON, 0x30002000);
@@ -1234,10 +1236,26 @@ static void rk628_csi_initial_setup(struct v4l2_subdev *sd)
 			SW_VSYNC_POL(1));
 	rk628_hdmirx_controller_reset(sd);
 
-	def_edid.pad = 0;
-	def_edid.start_block = 0;
-	def_edid.blocks = 2;
-	def_edid.edid = edid_init_data;
+	/* The vendor EDID describes a panel with a non-D65 white point.
+	 * Colour-managed hosts compensate for it and send a yellow cast.
+	 * Only adjust the initial EDID, never a userspace replacement.
+	 */
+	memcpy(edid, edid_init_data, sizeof(edid));
+	if (csi->full_range_rgb) {
+		static const u8 srgb[] = {
+			0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54
+		};
+		int i;
+
+		edid[24] |= BIT(2);
+		memcpy(edid + 25, srgb, sizeof(srgb));
+		edid[127] = 0;
+		for (i = 0; i < 127; i++)
+			edid[127] -= edid[i];
+	}
+
+	def_edid.blocks = sizeof(edid) / EDID_BLOCK_SIZE;
+	def_edid.edid = edid;
 	rk628_csi_s_edid(sd, &def_edid);
 	rk628_hdmirx_set_hdcp(csi->rk628, &csi->hdcp, false);
 
@@ -2255,6 +2273,7 @@ static int rk628_csi_probe_of(struct rk628_csi *csi)
 	csi->enable_hdcp = hdcp1x_enable;
 	csi->i2s_enable_default = i2s_enable_default;
 	csi->scaler_en = scaler_en;
+	csi->full_range_rgb = device_property_read_bool(dev, "rockchip,rgb-to-yuv-full-range");
 	if (csi->scaler_en)
 		csi->timings = dst_timing;
 	csi->continues_clk = continues_clk;
