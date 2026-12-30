@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/mmc/host.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/mmc/slot-gpio.h>
 #include <linux/pm_runtime.h>
 #include <linux/rockchip/cpu.h>
@@ -437,6 +438,38 @@ static const struct of_device_id dw_mci_rockchip_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dw_mci_rockchip_match);
 
+/*
+ * A shared regulator does not order the SD host after the IO-domain
+ * notifier. On RK3568 an early CMD11 then switches VQMMC without changing
+ * the pad voltage. Wait for the built-in supplier before enumerating the
+ * boot card, but never strand rootwait if the supplier failed to probe.
+ */
+static bool dw_mci_rockchip_wait_iodomain(struct device *dev)
+{
+	struct platform_device *iod;
+	struct device_node *np;
+	bool ready = false;
+
+	if (!IS_BUILTIN(CONFIG_MMC_DW_ROCKCHIP) ||
+	    !IS_BUILTIN(CONFIG_ROCKCHIP_IODOMAIN))
+		return false;
+
+	np = of_parse_phandle(dev->of_node, "rockchip,io-domain", 0);
+	if (!np)
+		return false;
+
+	iod = of_find_device_by_node(np);
+	of_node_put(np);
+	if (iod) {
+		device_lock(&iod->dev);
+		ready = device_is_bound(&iod->dev);
+		device_unlock(&iod->dev);
+		put_device(&iod->dev);
+	}
+
+	return !ready && driver_deferred_probe_check_state(dev) == -EPROBE_DEFER;
+}
+
 static int dw_mci_rockchip_probe(struct platform_device *pdev)
 {
 	const struct dw_mci_drv_data *drv_data;
@@ -446,6 +479,10 @@ static int dw_mci_rockchip_probe(struct platform_device *pdev)
 
 	if (!pdev->dev.of_node)
 		return -ENODEV;
+
+	if (dw_mci_rockchip_wait_iodomain(&pdev->dev))
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "waiting for VQMMC IO domain\n");
 
 	if ((!device_property_read_bool(&pdev->dev, "non-removable") &&
 	     !device_property_read_bool(&pdev->dev, "cd-gpios")) ||

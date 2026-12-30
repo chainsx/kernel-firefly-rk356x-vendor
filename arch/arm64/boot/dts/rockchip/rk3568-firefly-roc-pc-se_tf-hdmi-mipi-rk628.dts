@@ -24,6 +24,10 @@
 
 };
 
+&sdmmc0 {
+	rockchip,io-domain = <&pmu_io_domains>;
+};
+
 &route_hdmi {
     status = "okay";
     connect = <&vp0_out_hdmi>;
