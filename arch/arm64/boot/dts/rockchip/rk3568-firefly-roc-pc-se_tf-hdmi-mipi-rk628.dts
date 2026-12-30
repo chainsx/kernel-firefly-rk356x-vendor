@@ -37,3 +37,26 @@
     status = "okay";
     connect = <&vp0_out_hdmi>;
 };
+
+/* UART2 uses the same pins as the early console. */
+&{/fiq-debugger} {
+	status = "disabled";
+};
+
+&uart2 {
+	status = "okay";
+};
+
+&rkcif_mipi_lvds {
+	pikvm,rk628;
+};
+
+/* Disconnect the unused camera route; DPHY0 feeds CSI2 -> CIF only. */
+&rkisp_vir0 {
+	status = "disabled";
+	/delete-node/ port;
+};
+
+&rkisp_mmu {
+	status = "disabled";
+};

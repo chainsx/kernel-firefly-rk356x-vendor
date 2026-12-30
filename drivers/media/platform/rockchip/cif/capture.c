@@ -6825,6 +6825,19 @@ static int rkcif_enum_input(struct file *file, void *priv,
 	return 0;
 }
 
+/* RK3568 uses two logical colour planes to size a single packed YUYV
+ * buffer. Keep the internal DMA layout, report the packed pitch to userspace.
+ */
+static void rkcif_hdmi_pitch(struct rkcif_stream *stream,
+			     struct v4l2_pix_format_mplane *pix)
+{
+	if (pix->pixelformat == V4L2_PIX_FMT_YUYV && pix->num_planes == 1 &&
+	    pix->plane_fmt[0].bytesperline == pix->width &&
+	    pix->plane_fmt[0].sizeimage == pix->width * pix->height * 2 &&
+	    device_property_read_bool(stream->cifdev->dev, "pikvm,rk628"))
+		pix->plane_fmt[0].bytesperline = pix->width * 2;
+}
+
 static int rkcif_try_fmt_vid_cap_mplane(struct file *file, void *fh,
 					struct v4l2_format *f)
 {
@@ -6832,6 +6845,8 @@ static int rkcif_try_fmt_vid_cap_mplane(struct file *file, void *fh,
 	int ret = 0;
 
 	ret = rkcif_set_fmt(stream, &f->fmt.pix_mp, true);
+	if (!ret)
+		rkcif_hdmi_pitch(stream, &f->fmt.pix_mp);
 
 	return ret;
 }
@@ -6992,6 +7007,8 @@ static int rkcif_s_fmt_vid_cap_mplane(struct file *file,
 	}
 
 	ret = rkcif_set_fmt(stream, &f->fmt.pix_mp, false);
+	if (!ret)
+		rkcif_hdmi_pitch(stream, &f->fmt.pix_mp);
 
 	return ret;
 }
@@ -7002,6 +7019,7 @@ static int rkcif_g_fmt_vid_cap_mplane(struct file *file, void *fh,
 	struct rkcif_stream *stream = video_drvdata(file);
 
 	f->fmt.pix_mp = stream->pixm;
+	rkcif_hdmi_pitch(stream, &f->fmt.pix_mp);
 
 	return 0;
 }
@@ -7466,6 +7484,51 @@ static long rkcif_ioctl_default(struct file *file, void *fh,
 	return 0;
 }
 
+/* HDMI timing belongs to the bridge, not the CSI receiver. uStreamer
+ * negotiates timings and watches source changes on the capture fd.
+ */
+static int rkcif_query_dv_timings(struct file *file, void *fh,
+				  struct v4l2_dv_timings *timings)
+{
+	struct rkcif_stream *stream = video_drvdata(file);
+
+	return v4l2_subdev_call(stream->cifdev->terminal_sensor.sd, video,
+				query_dv_timings, timings);
+}
+
+static int rkcif_g_dv_timings(struct file *file, void *fh,
+			      struct v4l2_dv_timings *timings)
+{
+	struct rkcif_stream *stream = video_drvdata(file);
+
+	return v4l2_subdev_call(stream->cifdev->terminal_sensor.sd, video,
+				g_dv_timings, timings);
+}
+
+static int rkcif_s_dv_timings(struct file *file, void *fh,
+			      struct v4l2_dv_timings *timings)
+{
+	struct rkcif_stream *stream = video_drvdata(file);
+
+	if (vb2_is_busy(&stream->vnode.buf_queue))
+		return -EBUSY;
+	return v4l2_subdev_call(stream->cifdev->terminal_sensor.sd, video,
+				s_dv_timings, timings);
+}
+
+static void rkcif_hdmi_notify(struct v4l2_subdev *sd, unsigned int notification,
+			      void *arg)
+{
+	struct rkcif_device *dev = container_of(sd->v4l2_dev,
+					       struct rkcif_device, v4l2_dev);
+	const struct v4l2_event *event = arg;
+
+	if (notification == V4L2_DEVICE_NOTIFY_EVENT &&
+	    event->type == V4L2_EVENT_SOURCE_CHANGE &&
+	    sd == dev->terminal_sensor.sd)
+		v4l2_event_queue(&dev->stream[0].vnode.vdev, event);
+}
+
 static const struct v4l2_ioctl_ops rkcif_v4l2_ioctl_ops = {
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_querybuf = vb2_ioctl_querybuf,
@@ -7629,6 +7692,22 @@ static int rkcif_register_stream_vdev(struct rkcif_stream *stream,
 	mutex_init(&node->vlock);
 
 	vdev->ioctl_ops = &rkcif_v4l2_ioctl_ops;
+	if (stream->id == RKCIF_STREAM_MIPI_ID0 &&
+	    device_property_read_bool(dev->dev, "pikvm,rk628")) {
+		struct v4l2_ioctl_ops *ops;
+
+		ops = devm_kmemdup(dev->dev, vdev->ioctl_ops, sizeof(*ops),
+				   GFP_KERNEL);
+		if (!ops)
+			return -ENOMEM;
+		ops->vidioc_query_dv_timings = rkcif_query_dv_timings;
+		ops->vidioc_g_dv_timings = rkcif_g_dv_timings;
+		ops->vidioc_s_dv_timings = rkcif_s_dv_timings;
+		ops->vidioc_subscribe_event = v4l2_src_change_event_subscribe;
+		ops->vidioc_unsubscribe_event = v4l2_event_unsubscribe;
+		vdev->ioctl_ops = ops;
+		v4l2_dev->notify = rkcif_hdmi_notify;
+	}
 	vdev->release = video_device_release_empty;
 	vdev->fops = &rkcif_fops;
 	vdev->minor = -1;
