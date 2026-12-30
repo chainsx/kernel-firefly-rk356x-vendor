@@ -291,7 +291,7 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd);
 static void rk628_csi_format_change(struct v4l2_subdev *sd);
 static void enable_stream(struct v4l2_subdev *sd, bool enable);
 static void rk628_hdmirx_vid_enable(struct v4l2_subdev *sd, bool en);
-static void rk628_csi_set_csi(struct v4l2_subdev *sd);
+static bool rk628_csi_set_csi(struct v4l2_subdev *sd, u32 avi);
 static void rk628_hdmirx_hpd_ctrl(struct v4l2_subdev *sd, bool en);
 static void rk628_hdmirx_controller_reset(struct v4l2_subdev *sd);
 static bool rk628_rcv_supported_res(struct v4l2_subdev *sd, u32 width,
@@ -667,29 +667,88 @@ static void rk62_csi_reset(struct v4l2_subdev *sd)
 	rk628_i2c_write(csi->rk628, CSITX_SYS_CTRL0_IMD, 0x0);
 }
 
+/* Sample an already locked, unscaled, progressive input. A zero packet
+ * is not evidence of a stable HDMI source (e.g. DVI or a mode change).
+ */
+static u32 rk628_csi_stable_avi(struct rk628_csi *csi)
+{
+	const struct v4l2_bt_timings *bt = &csi->src_timings.bt;
+	u32 status = 0, avi = 0;
+
+	if (csi->enable_hdcp || csi->scaler_en || csi->nosignal ||
+	    !csi->edid_blocks_written || !csi->avi_rcv_rdy ||
+	    !csi->vid_ints_en || bt->interlaced || !bt->pixelclock ||
+	    delayed_work_pending(&csi->delayed_work_res_change) ||
+	    delayed_work_pending(&csi->delayed_work_enable_hotplug) ||
+	    !v4l2_match_dv_timings(&csi->timings, &csi->src_timings, 0, false) ||
+	    rk628_i2c_read(csi->rk628, HDMI_RX_SCDC_REGS1, &status) ||
+	    !rk628_csi_rx_locked(status) ||
+	    rk628_i2c_read(csi->rk628, HDMI_RX_HDCP_CTRL, &status) ||
+	    (status & HDCP_ENABLE_MASK) ||
+	    rk628_i2c_read(csi->rk628, HDMI_RX_PDEC_AVI_PB, &avi))
+		return 0;
+
+	return avi;
+}
+
 static void enable_csitx(struct v4l2_subdev *sd)
 {
-	u32 i, ret, val;
 	struct rk628_csi *csi = to_csi(sd);
+	const struct v4l2_bt_timings *bt = &csi->src_timings.bt;
+	u32 i, avi = 0, val = 0, frame_us = 0;
+	int ret;
+
+	/* Overlap the three AVI samples with PHY setup and the TX bypass
+	 * interval. Never reuse a previous stream's AVI or PLL state.
+	 */
+	if (device_property_read_bool(csi->dev, "rockchip,low-latency")) {
+		mutex_lock(&csi->confctl_mutex);
+		avi = rk628_csi_stable_avi(csi);
+		if (avi) {
+			frame_us = DIV_ROUND_UP_ULL((u64)V4L2_DV_BT_FRAME_WIDTH(bt) *
+					V4L2_DV_BT_FRAME_HEIGHT(bt) * USEC_PER_SEC,
+					bt->pixelclock);
+			if (!frame_us || frame_us > 20000)
+				avi = 0;
+		}
+		mutex_unlock(&csi->confctl_mutex);
+	}
 
 	for (i = 0; i < CSITX_ERR_RETRY_TIMES; i++) {
-		rk628_csi_set_csi(sd);
+		if (!rk628_csi_set_csi(sd, avi))
+			avi = 0;
 		rk628_i2c_update_bits(csi->rk628, CSITX_CSITX_EN,
 					DPHY_EN_MASK |
 					CSITX_EN_MASK,
 					DPHY_EN(1) |
 					CSITX_EN(1));
 		rk628_i2c_write(csi->rk628, CSITX_CONFIG_DONE, CONFIG_DONE_IMD);
-		msleep(40);
+		if (avi) {
+			usleep_range(30000, 31000);
+			mutex_lock(&csi->confctl_mutex);
+			ret = rk628_csi_stable_avi(csi) == avi;
+			mutex_unlock(&csi->confctl_mutex);
+			if (!ret) {
+				avi = 0;
+				continue;
+			}
+		} else {
+			msleep(40);
+		}
 		rk628_i2c_write(csi->rk628, CSITX_ERR_INTR_CLR_IMD, 0xffffffff);
 		rk628_i2c_update_bits(csi->rk628, CSITX_SYS_CTRL1,
 				BYPASS_SELECT_MASK, BYPASS_SELECT(0));
 		rk628_i2c_write(csi->rk628, CSITX_CONFIG_DONE, CONFIG_DONE_IMD);
-		msleep(40);
+		/* Cover two frame boundaries before accepting the stream. */
+		if (avi)
+			usleep_range(2 * frame_us + 500, 2 * frame_us + 1500);
+		else
+			msleep(40);
 		ret = rk628_i2c_read(csi->rk628, CSITX_ERR_INTR_RAW_STATUS_IMD, &val);
 		if (!ret && !val)
 			break;
 
+		avi = 0;
 		v4l2_err(sd, "%s csitx err, retry:%d, err status:%#x, ret:%d\n",
 				__func__, i, val, ret);
 	}
@@ -851,14 +910,15 @@ static void rk628_post_process_setup(struct v4l2_subdev *sd)
 	dst_bt->pixelclock = dst_pclk;
 }
 
-static void rk628_csi_set_csi(struct v4l2_subdev *sd)
+static bool rk628_csi_set_csi(struct v4l2_subdev *sd, u32 avi)
 {
 	struct rk628_csi *csi = to_csi(sd);
 	u8 video_fmt;
 	u8 lanes = csi->csi_lanes_in_use;
 	u8 lane_num;
 	u8 dphy_lane_en;
-	u32 wc_usrdef, val;
+	u32 wc_usrdef, val = 0;
+	ktime_t start = ktime_get();
 	int avi_rdy;
 
 	lane_num = lanes - 1;
@@ -875,7 +935,8 @@ static void rk628_csi_set_csi(struct v4l2_subdev *sd)
 		csi->txphy_pwron = false;
 	}
 
-	mipi_dphy_power_on(csi);
+	if (mipi_dphy_power_on(csi))
+		avi = 0;
 	csi->txphy_pwron = true;
 	v4l2_dbg(2, debug, sd, "%s: txphy power on!\n", __func__);
 	usleep_range(1000, 1500);
@@ -929,10 +990,17 @@ static void rk628_csi_set_csi(struct v4l2_subdev *sd)
 	v4l2_dbg(1, debug, sd, "%s csi cofig done\n", __func__);
 
 	mutex_lock(&csi->confctl_mutex);
-	avi_rdy = rk628_is_avi_ready(csi->rk628, csi->avi_rcv_rdy);
+	if (avi && ktime_ms_delta(ktime_get(), start) >= 30 &&
+	    rk628_csi_stable_avi(csi) == avi) {
+		avi_rdy = 1;
+		val = avi;
+	} else {
+		avi = 0;
+		avi_rdy = rk628_is_avi_ready(csi->rk628, csi->avi_rcv_rdy);
+		rk628_i2c_read(csi->rk628, HDMI_RX_PDEC_AVI_PB, &val);
+	}
 	mutex_unlock(&csi->confctl_mutex);
 
-	rk628_i2c_read(csi->rk628, HDMI_RX_PDEC_AVI_PB, &val);
 	video_fmt = (val & VIDEO_FORMAT_MASK) >> 5;
 	v4l2_dbg(1, debug, &csi->sd, "%s PDEC_AVI_PB:%#x, video format:%d\n",
 			__func__, val, video_fmt);
@@ -955,6 +1023,7 @@ static void rk628_csi_set_csi(struct v4l2_subdev *sd)
 		csi->nosignal = true;
 		schedule_delayed_work(&csi->delayed_work_enable_hotplug, HZ / 20);
 	}
+	return avi != 0;
 }
 
 static int rk628_hdmirx_phy_power_on(struct v4l2_subdev *sd)

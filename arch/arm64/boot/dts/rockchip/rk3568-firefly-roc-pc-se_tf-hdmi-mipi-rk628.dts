@@ -29,6 +29,7 @@
 };
 
 &rk628_csi_v4l2 {
+	rockchip,low-latency;
 	rockchip,rgb-to-yuv-full-range;
 };
 
