@@ -372,6 +372,11 @@ static void rk628_hdmirx_ctrl_enable(struct v4l2_subdev *sd, int en)
 	}
 }
 
+static bool rk628_csi_rx_locked(u32 status)
+{
+	return (status & 0xfff) == 0xf00;
+}
+
 static int rk628_csi_get_detected_timings(struct v4l2_subdev *sd,
 				     struct v4l2_dv_timings *timings)
 {
@@ -388,8 +393,14 @@ static int rk628_csi_get_detected_timings(struct v4l2_subdev *sd,
 __retry:
 	memset(timings, 0, sizeof(struct v4l2_dv_timings));
 	timings->type = V4L2_DV_BT_656_1120;
-	rk628_i2c_read(csi->rk628, HDMI_RX_SCDC_REGS1, &val);
-	status = val;
+	/*
+	 * Mode registers can retain the old geometry and a bogus clock
+	 * after signal loss. Require the same lock as PHY setup.
+	 */
+	if (!csi->edid_blocks_written ||
+	    rk628_i2c_read(csi->rk628, HDMI_RX_SCDC_REGS1, &status) ||
+	    !rk628_csi_rx_locked(status))
+		return -ENOLCK;
 
 	rk628_i2c_read(csi->rk628, HDMI_RX_MD_STS, &val);
 	bt->interlaced = val & ILACE_STS ?
@@ -505,6 +516,9 @@ static void rk628_csi_delayed_work_enable_hotplug(struct work_struct *work)
 	csi->avi_rcv_rdy = false;
 	plugin = tx_5v_power_present(sd);
 	v4l2_ctrl_s_ctrl(csi->detect_tx_5v_ctrl, plugin);
+	/* A cleared EDID must keep HPD low even if +5 V is still high. */
+	if (!csi->edid_blocks_written)
+		plugin = false;
 	v4l2_dbg(1, debug, sd, "%s: 5v_det:%d\n", __func__, plugin);
 	if (plugin) {
 		rk628_csi_enable_interrupts(sd, false);
@@ -565,7 +579,7 @@ static void rk628_delayed_work_res_change(struct work_struct *work)
 
 	mutex_lock(&csi->confctl_mutex);
 	csi->avi_rcv_rdy = false;
-	plugin = tx_5v_power_present(sd);
+	plugin = csi->edid_blocks_written && tx_5v_power_present(sd);
 	v4l2_dbg(1, debug, sd, "%s: 5v_det:%d\n", __func__, plugin);
 	if (plugin) {
 		if (rk628_check_resulotion_change(sd)) {
@@ -1090,10 +1104,10 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd)
 
 			if (cnt >= 15)
 				break;
-		} while (((status & 0xfff) != 0xf00) ||
+		} while (!rk628_csi_rx_locked(status) ||
 				(!rk628_rcv_supported_res(sd, width, height)));
 
-		if (((status & 0xfff) != 0xf00) ||
+		if (!rk628_csi_rx_locked(status) ||
 				(!rk628_rcv_supported_res(sd, width, height))) {
 			v4l2_err(sd, "%s hdmi rxphy lock failed, retry:%d\n",
 					__func__, i);
@@ -1161,8 +1175,6 @@ static void rk628_csi_initial_setup(struct v4l2_subdev *sd)
 		mipi_dphy_power_on(csi);
 	}
 	csi->txphy_pwron = true;
-	if (tx_5v_power_present(sd))
-		schedule_delayed_work(&csi->delayed_work_enable_hotplug, msecs_to_jiffies(1000));
 }
 
 static void rk628_csi_format_change(struct v4l2_subdev *sd)
@@ -1345,7 +1357,8 @@ static int rk628_csi_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
  */
 static void rk628_csi_check_lock(struct rk628_csi *csi, bool unlocked)
 {
-	if (!unlocked || delayed_work_pending(&csi->delayed_work_res_change) ||
+	if (!unlocked || !csi->edid_blocks_written ||
+	    delayed_work_pending(&csi->delayed_work_res_change) ||
 	    delayed_work_pending(&csi->delayed_work_enable_hotplug) ||
 	    !tx_5v_power_present(&csi->sd)) {
 		csi->unlock_since = 0;
@@ -1736,11 +1749,14 @@ static int rk628_csi_s_edid(struct v4l2_subdev *sd,
 		return -E2BIG;
 	}
 
+	mutex_lock(&csi->confctl_mutex);
+	csi->unlock_since = 0;
 	rk628_hdmirx_hpd_ctrl(sd, false);
 
 	if (edid->blocks == 0) {
 		csi->edid_blocks_written = 0;
-		return 0;
+		csi->nosignal = true;
+		goto out;
 	}
 
 	/* edid access by apb when write, i2c slave addr: 0x0 */
@@ -1774,9 +1790,15 @@ static int rk628_csi_s_edid(struct v4l2_subdev *sd,
 	csi->edid_blocks_written = edid->blocks;
 	udelay(100);
 
-	if (tx_5v_power_present(sd))
+	/* The initial EDID and a userspace replacement both need training. */
+	if (tx_5v_power_present(sd)) {
 		rk628_hdmirx_hpd_ctrl(sd, true);
+		mod_delayed_work(system_wq, &csi->delayed_work_enable_hotplug,
+				 msecs_to_jiffies(1000));
+	}
 
+out:
+	mutex_unlock(&csi->confctl_mutex);
 	return 0;
 }
 
