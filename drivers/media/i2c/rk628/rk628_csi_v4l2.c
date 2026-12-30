@@ -695,7 +695,7 @@ static u32 rk628_csi_stable_avi(struct rk628_csi *csi)
 static void enable_csitx(struct v4l2_subdev *sd)
 {
 	struct rk628_csi *csi = to_csi(sd);
-	const struct v4l2_bt_timings *bt = &csi->src_timings.bt;
+	struct v4l2_fract interval;
 	u32 i, avi = 0, val = 0, frame_us = 0;
 	int ret;
 
@@ -706,9 +706,9 @@ static void enable_csitx(struct v4l2_subdev *sd)
 		mutex_lock(&csi->confctl_mutex);
 		avi = rk628_csi_stable_avi(csi);
 		if (avi) {
-			frame_us = DIV_ROUND_UP_ULL((u64)V4L2_DV_BT_FRAME_WIDTH(bt) *
-					V4L2_DV_BT_FRAME_HEIGHT(bt) * USEC_PER_SEC,
-					bt->pixelclock);
+			interval = v4l2_calc_timeperframe(&csi->src_timings);
+			frame_us = DIV_ROUND_UP_ULL((u64)interval.numerator * USEC_PER_SEC,
+						    interval.denominator);
 			if (!frame_us || frame_us > 20000)
 				avi = 0;
 		}
@@ -1895,10 +1895,17 @@ static int rk628_csi_g_frame_interval(struct v4l2_subdev *sd,
 				    struct v4l2_subdev_frame_interval *fi)
 {
 	struct rk628_csi *csi = to_csi(sd);
-	const struct rk628_csi_mode *mode = csi->cur_mode;
 
 	mutex_lock(&csi->confctl_mutex);
-	fi->interval = mode->max_fps;
+	/* HDMI timings can change without a pad set_fmt. cur_mode may
+	 * still refer to the first (UHD30) entry even at 1080p60.
+	 */
+	if (csi->plat_data->tx_mode == CSI_MODE && !csi->scaler_en &&
+	    !csi->nosignal && !csi->src_timings.bt.interlaced &&
+	    csi->src_timings.bt.pixelclock)
+		fi->interval = v4l2_calc_timeperframe(&csi->src_timings);
+	else
+		fi->interval = csi->cur_mode->max_fps;
 	mutex_unlock(&csi->confctl_mutex);
 
 	return 0;

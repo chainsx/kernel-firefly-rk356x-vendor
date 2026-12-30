@@ -5014,10 +5014,11 @@ void rkcif_do_stop_stream(struct rkcif_stream *stream,
 
 	if (mode == stream->cur_stream_mode) {
 		if (stream->dma_en) {
-			if (!dev->sensor_linetime)
-				dev->sensor_linetime = rkcif_get_linetime(stream);
+			/* HDMI bridges may have no sensor VBLANK control. */
 			vblank = rkcif_get_sensor_vblank(dev);
 			if (vblank) {
+				if (!dev->sensor_linetime)
+					dev->sensor_linetime = rkcif_get_linetime(stream);
 				frame_time_ns = (vblank + dev->terminal_sensor.raw_rect.height) *
 						dev->sensor_linetime;
 				spin_lock_irqsave(&stream->fps_lock, flags);
