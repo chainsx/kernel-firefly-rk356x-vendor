@@ -455,6 +455,12 @@ static int rk628_combrxphy_set_hdmi_mode_for_cable(struct rk628 *rk628, int f)
 	}
 
 	if (j == CLK_STABLE_LOOP_CNT) {
+		/* No TMDS clock even after the termination fallback. Distinguish
+		 * an idle source from a marginal clock or a failed alignment.
+		 */
+		if (state == 5 && !cdr_data_max)
+			return -ENOLINK;
+
 		rk628_i2c_read(rk628, COMBRX_REG(0x6630), &val_a);
 		rk628_i2c_read(rk628, COMBRX_REG(0x6608), &val_b);
 		dev_err(rk628->dev,
@@ -468,18 +474,18 @@ static int rk628_combrxphy_set_hdmi_mode_for_cable(struct rk628 *rk628, int f)
 	}
 
 	rk628_i2c_read(rk628, COMBRX_REG(0x6654), &val);
-	if ((val & 0x1f0000) == 0x1f0000) {
+	cdr_mode = (val >> 16) & 0x1f;
+	if (cdr_mode >= ARRAY_SIZE(cdr_mode_to_khz)) {
 		rk628_i2c_read(rk628, COMBRX_REG(0x6630), &val_a);
 		rk628_i2c_read(rk628, COMBRX_REG(0x6608), &val_b);
 		dev_err(rk628->dev,
-			"clock error: 0x1f, reg_0x6630:%#x, reg_0x6608:%#x",
-			val_a, val_b);
+			"invalid CDR mode: %#x, reg_0x6630:%#x, reg_0x6608:%#x",
+			cdr_mode, val_a, val_b);
 
 		return -EINVAL;
 	}
 
-	cdr_mode = (val >> 16) & 0x1f;
-	cdr_data =  val & 0xffff;
+	cdr_data = val & 0xffff;
 	dev_info(rk628->dev, "cdr_mode:%d, cdr_data:%d\n", cdr_mode, cdr_data);
 
 	/* step5: manually configure PLL

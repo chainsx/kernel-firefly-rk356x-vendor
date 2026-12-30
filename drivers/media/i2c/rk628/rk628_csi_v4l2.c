@@ -65,6 +65,7 @@ MODULE_PARM_DESC(debug, "debug level (0-3)");
 #define MODETCLK_CNT_NUM		1000
 #define MODETCLK_HZ			49500000
 #define RXPHY_CFG_MAX_TIMES		15
+#define RXPHY_CLOCK_RETRIES		4
 #define CSITX_ERR_RETRY_TIMES		3
 
 #define YUV422_8BIT			0x1e
@@ -120,6 +121,8 @@ struct rk628_csi {
 	int hdmirx_irq;
 	int plugin_irq;
 	unsigned long unlock_since;
+	u8 clock_retries;
+	bool low_latency;
 	bool nosignal;
 	bool rxphy_pwron;
 	bool txphy_pwron;
@@ -499,10 +502,28 @@ static void rk628_hdmirx_config_all(struct v4l2_subdev *sd)
 
 	rk628_hdmirx_controller_setup(csi->rk628);
 	ret = rk628_hdmirx_phy_setup(sd);
-	if (ret >= 0)
+	if (ret >= 0) {
+		csi->clock_retries = 0;
 		rk628_csi_format_change(sd);
-	else
-		csi->nosignal = true;
+		return;
+	}
+
+	csi->nosignal = true;
+	/*
+	 * A source can keep +5 V and EDID alive while its TMDS clock is
+	 * off. Retry at 0.5, 1, 2 and 4 s without holding confctl_mutex
+	 * between attempts. Then leave retries to polling clients. Never
+	 * pulse HPD: that can turn a sleeping display into a disconnect.
+	 */
+	if (ret == -ENOLINK && csi->low_latency &&
+	    csi->clock_retries < RXPHY_CLOCK_RETRIES &&
+	    csi->edid_blocks_written && tx_5v_power_present(sd)) {
+		unsigned int delay = 500U << csi->clock_retries;
+
+		csi->clock_retries++;
+		schedule_delayed_work(&csi->delayed_work_enable_hotplug,
+				      msecs_to_jiffies(delay));
+	}
 }
 
 static void rk628_csi_delayed_work_enable_hotplug(struct work_struct *work)
@@ -538,6 +559,7 @@ static void rk628_csi_delayed_work_enable_hotplug(struct work_struct *work)
 		rk628_hdmirx_hpd_ctrl(sd, false);
 		rk628_hdmirx_phy_power_off(sd);
 		rk628_hdmirx_controller_reset(sd);
+		csi->clock_retries = 0;
 		csi->nosignal = true;
 	}
 	mutex_unlock(&csi->confctl_mutex);
@@ -702,7 +724,7 @@ static void enable_csitx(struct v4l2_subdev *sd)
 	/* Overlap the three AVI samples with PHY setup and the TX bypass
 	 * interval. Never reuse a previous stream's AVI or PLL state.
 	 */
-	if (device_property_read_bool(csi->dev, "rockchip,low-latency")) {
+	if (csi->low_latency) {
 		mutex_lock(&csi->confctl_mutex);
 		avi = rk628_csi_stable_avi(csi);
 		if (avi) {
@@ -1057,7 +1079,8 @@ static int rk628_hdmirx_phy_power_on(struct v4l2_subdev *sd)
 		ret = rk628_rxphy_power_on(csi->rk628, f);
 		if (ret) {
 			csi->rxphy_pwron = false;
-			v4l2_err(sd, "hdmi rxphy power on failed\n");
+			if (ret != -ENOLINK)
+				v4l2_err(sd, "hdmi rxphy power on failed\n");
 		} else {
 			csi->rxphy_pwron = true;
 		}
@@ -1144,6 +1167,8 @@ static int rk628_hdmirx_phy_setup(struct v4l2_subdev *sd)
 
 	for (i = 0; i < RXPHY_CFG_MAX_TIMES; i++) {
 		ret = rk628_hdmirx_phy_power_on(sd);
+		if (ret == -ENOLINK && csi->low_latency)
+			return ret;
 		if (ret < 0) {
 			msleep(50);
 			continue;
@@ -1446,6 +1471,8 @@ static int rk628_csi_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
  */
 static void rk628_csi_check_lock(struct rk628_csi *csi, bool unlocked)
 {
+	unsigned long debounce = csi->low_latency && !csi->clock_retries ? HZ : 5 * HZ;
+
 	if (!unlocked || !csi->edid_blocks_written ||
 	    delayed_work_pending(&csi->delayed_work_res_change) ||
 	    delayed_work_pending(&csi->delayed_work_enable_hotplug) ||
@@ -1456,7 +1483,7 @@ static void rk628_csi_check_lock(struct rk628_csi *csi, bool unlocked)
 
 	if (!csi->unlock_since) {
 		csi->unlock_since = jiffies;
-	} else if (time_after_eq(jiffies, csi->unlock_since + 5 * HZ)) {
+	} else if (time_after_eq(jiffies, csi->unlock_since + debounce)) {
 		csi->unlock_since = 0;
 		v4l2_dbg(1, debug, &csi->sd, "retrying HDMI receiver setup\n");
 		schedule_delayed_work(&csi->delayed_work_enable_hotplug, 0);
@@ -1469,7 +1496,15 @@ static int rk628_csi_g_input_status(struct v4l2_subdev *sd, u32 *status)
 
 	mutex_lock(&csi->confctl_mutex);
 	*status = no_signal(sd) ? V4L2_IN_ST_NO_SIGNAL : 0;
-	rk628_csi_check_lock(csi, csi->nosignal);
+	/* Clock loss need not raise a mode-change or plug interrupt. */
+	if (csi->low_latency && !*status) {
+		u32 scdc;
+
+		if (rk628_i2c_read(csi->rk628, HDMI_RX_SCDC_REGS1, &scdc) ||
+		    !rk628_csi_rx_locked(scdc))
+			*status = V4L2_IN_ST_NO_SIGNAL;
+	}
+	rk628_csi_check_lock(csi, *status != 0);
 	mutex_unlock(&csi->confctl_mutex);
 
 	v4l2_dbg(1, debug, sd, "%s: status = 0x%x\n", __func__, *status);
@@ -1840,6 +1875,7 @@ static int rk628_csi_s_edid(struct v4l2_subdev *sd,
 
 	mutex_lock(&csi->confctl_mutex);
 	csi->unlock_since = 0;
+	csi->clock_retries = 0;
 	rk628_hdmirx_hpd_ctrl(sd, false);
 
 	if (edid->blocks == 0) {
@@ -2166,8 +2202,8 @@ static irqreturn_t plugin_detect_irq(int irq, void *dev_id)
 	struct rk628_csi *csi = dev_id;
 	struct v4l2_subdev *sd = &csi->sd;
 
-	/* control hpd after 50ms */
-	schedule_delayed_work(&csi->delayed_work_enable_hotplug, HZ / 20);
+	/* A real plug event takes priority over a delayed clock retry. */
+	mod_delayed_work(system_wq, &csi->delayed_work_enable_hotplug, HZ / 20);
 	tx_5v_power_present(sd);
 
 	return IRQ_HANDLED;
@@ -2280,6 +2316,7 @@ static int rk628_csi_probe_of(struct rk628_csi *csi)
 	csi->enable_hdcp = hdcp1x_enable;
 	csi->i2s_enable_default = i2s_enable_default;
 	csi->scaler_en = scaler_en;
+	csi->low_latency = device_property_read_bool(dev, "rockchip,low-latency");
 	csi->full_range_rgb = device_property_read_bool(dev, "rockchip,rgb-to-yuv-full-range");
 	if (csi->scaler_en)
 		csi->timings = dst_timing;
@@ -2576,8 +2613,8 @@ static int rk628_csi_probe(struct i2c_client *client,
 err_work_queues:
 	if (!csi->hdmirx_irq)
 		flush_work(&csi->work_i2c_poll);
-	cancel_delayed_work(&csi->delayed_work_enable_hotplug);
-	cancel_delayed_work(&csi->delayed_work_res_change);
+	cancel_delayed_work_sync(&csi->delayed_work_res_change);
+	cancel_delayed_work_sync(&csi->delayed_work_enable_hotplug);
 	rk628_hdmirx_audio_destroy(csi->audio_info);
 err_hdl:
 	mutex_destroy(&csi->confctl_mutex);
@@ -2596,8 +2633,8 @@ static int rk628_csi_remove(struct i2c_client *client)
 	}
 	rk628_hdmirx_audio_cancel_work_audio(csi->audio_info, true);
 	rk628_hdmirx_audio_cancel_work_rate_change(csi->audio_info, true);
-	cancel_delayed_work_sync(&csi->delayed_work_enable_hotplug);
 	cancel_delayed_work_sync(&csi->delayed_work_res_change);
+	cancel_delayed_work_sync(&csi->delayed_work_enable_hotplug);
 
 	if (csi->rxphy_pwron)
 		rk628_rxphy_power_off(csi->rk628);
