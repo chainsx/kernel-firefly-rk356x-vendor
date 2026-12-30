@@ -119,6 +119,7 @@ struct rk628_csi {
 	u32 stream_state;
 	int hdmirx_irq;
 	int plugin_irq;
+	unsigned long unlock_since;
 	bool nosignal;
 	bool rxphy_pwron;
 	bool txphy_pwron;
@@ -413,15 +414,12 @@ __retry:
 	tmp_data = ((tmp_data * MODETCLK_HZ) + MODETCLK_CNT_NUM / 2);
 	do_div(tmp_data, MODETCLK_CNT_NUM);
 	tmds_clk = tmp_data;
-	if (!htotal || !vtotal) {
-		v4l2_err(&csi->sd, "timing err, htotal:%d, vtotal:%d\n",
-				htotal, vtotal);
-		if (retry++ < 5)
-			goto __retry;
-
+	if (!htotal || !vtotal || !hact || !vact || !tmds_clk ||
+	    (vact == 1080 && vtotal > 1500))
 		goto TIMING_ERR;
-	}
 	fps = (tmds_clk + (htotal * vtotal) / 2) / (htotal * vtotal);
+	if (!fps)
+		goto TIMING_ERR;
 
 	rk628_i2c_read(csi->rk628, HDMI_RX_MD_HT0, &val);
 	modetclk_cnt_hs = val & 0xffff;
@@ -436,8 +434,6 @@ __retry:
 
 	if ((hofs_pix < hs) || (htotal < (hact + hofs_pix)) ||
 			(vtotal < (vact + vs + vbp))) {
-		v4l2_err(sd, "timing err, total:%dx%d, act:%dx%d, hofs:%d, hs:%d, vs:%d, vbp:%d\n",
-			 htotal, vtotal, hact, vact, hofs_pix, hs, vs, vbp);
 		goto TIMING_ERR;
 	}
 	hbp = hofs_pix - hs;
@@ -463,9 +459,6 @@ __retry:
 		bt->pixelclock /= 2;
 	}
 
-	if (vact == 1080 && vtotal > 1500)
-		goto __retry;
-
 	v4l2_dbg(1, debug, sd, "SCDC_REGS1:%#x, act:%dx%d, total:%dx%d, fps:%d, pixclk:%llu\n",
 		 status, hact, vact, htotal, vtotal, fps, bt->pixelclock);
 	v4l2_dbg(1, debug, sd, "hfp:%d, hs:%d, hbp:%d, vfp:%d, vs:%d, vbp:%d, interlace:%d\n",
@@ -479,6 +472,11 @@ __retry:
 	return 0;
 
 TIMING_ERR:
+	/* The mode detector can expose a mix of old and new registers. */
+	if (retry++ < 5)
+		goto __retry;
+	v4l2_dbg(1, debug, sd, "no stable timings: active %ux%u, total %ux%u\n",
+		 hact, vact, htotal, vtotal);
 	return -ENOLCK;
 }
 
@@ -489,10 +487,10 @@ static void rk628_hdmirx_config_all(struct v4l2_subdev *sd)
 
 	rk628_hdmirx_controller_setup(csi->rk628);
 	ret = rk628_hdmirx_phy_setup(sd);
-	if (ret >= 0) {
+	if (ret >= 0)
 		rk628_csi_format_change(sd);
-		csi->nosignal = false;
-	}
+	else
+		csi->nosignal = true;
 }
 
 static void rk628_csi_delayed_work_enable_hotplug(struct work_struct *work)
@@ -585,7 +583,6 @@ static void rk628_delayed_work_res_change(struct work_struct *work)
 					      SW_I2S_DATA_OEN(0));
 		} else {
 			rk628_csi_format_change(sd);
-			csi->nosignal = false;
 			rk628_csi_enable_interrupts(sd, true);
 		}
 	}
@@ -1177,7 +1174,12 @@ static void rk628_csi_format_change(struct v4l2_subdev *sd)
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
 	};
 
-	rk628_csi_get_detected_timings(sd, &timings);
+	if (rk628_csi_get_detected_timings(sd, &timings)) {
+		csi->nosignal = true;
+		return;
+	}
+	csi->nosignal = false;
+	csi->unlock_since = 0;
 	if (!v4l2_match_dv_timings(&csi->timings, &timings, 0, false)) {
 		/* automatically set timing rather than set by userspace */
 		rk628_csi_s_dv_timings(sd, &timings);
@@ -1317,7 +1319,9 @@ static void rk628_csi_work_i2c_poll(struct work_struct *work)
 			work_i2c_poll);
 	struct v4l2_subdev *sd = &csi->sd;
 
+	mutex_lock(&csi->confctl_mutex);
 	rk628_csi_format_change(sd);
+	mutex_unlock(&csi->confctl_mutex);
 }
 
 static int rk628_csi_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
@@ -1333,24 +1337,38 @@ static int rk628_csi_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
 	}
 }
 
+/*
+ * Some sources keep +5 V high while switching modes or sleeping. If PHY
+ * setup times out, no new plug IRQ is guaranteed when the clock returns.
+ * Retry from polling clients, including those using only QUERY_DV_TIMINGS.
+ * Called with confctl_mutex held; never retrain on a single bad sample.
+ */
+static void rk628_csi_check_lock(struct rk628_csi *csi, bool unlocked)
+{
+	if (!unlocked || delayed_work_pending(&csi->delayed_work_res_change) ||
+	    delayed_work_pending(&csi->delayed_work_enable_hotplug) ||
+	    !tx_5v_power_present(&csi->sd)) {
+		csi->unlock_since = 0;
+		return;
+	}
+
+	if (!csi->unlock_since) {
+		csi->unlock_since = jiffies;
+	} else if (time_after_eq(jiffies, csi->unlock_since + 5 * HZ)) {
+		csi->unlock_since = 0;
+		v4l2_dbg(1, debug, &csi->sd, "retrying HDMI receiver setup\n");
+		schedule_delayed_work(&csi->delayed_work_enable_hotplug, 0);
+	}
+}
+
 static int rk628_csi_g_input_status(struct v4l2_subdev *sd, u32 *status)
 {
 	struct rk628_csi *csi = to_csi(sd);
-	static u8 cnt;
 
-	*status = 0;
-	*status |= no_signal(sd) ? V4L2_IN_ST_NO_SIGNAL : 0;
-
-	if (no_signal(sd) && tx_5v_power_present(sd)) {
-		if (cnt++ >= 6) {
-			cnt = 0;
-			v4l2_info(sd, "no signal but 5v_det, recfg hdmirx!\n");
-			schedule_delayed_work(&csi->delayed_work_enable_hotplug,
-					HZ / 20);
-		}
-	} else {
-		cnt = 0;
-	}
+	mutex_lock(&csi->confctl_mutex);
+	*status = no_signal(sd) ? V4L2_IN_ST_NO_SIGNAL : 0;
+	rk628_csi_check_lock(csi, csi->nosignal);
+	mutex_unlock(&csi->confctl_mutex);
 
 	v4l2_dbg(1, debug, sd, "%s: status = 0x%x\n", __func__, *status);
 
@@ -1414,6 +1432,7 @@ static int rk628_csi_query_dv_timings(struct v4l2_subdev *sd,
 
 	mutex_lock(&csi->confctl_mutex);
 	ret = rk628_csi_get_detected_timings(sd, timings);
+	rk628_csi_check_lock(csi, ret == -ENOLCK);
 	mutex_unlock(&csi->confctl_mutex);
 	if (ret)
 		return ret;
