@@ -88,6 +88,7 @@
 #define SW_SPLIT_EN			BIT(0)
 #define GRF_CSC_CTRL_CON		0x0038
 #define SW_YUV2VYU_SWP(x)		HIWORD_UPDATE(x, 8, 8)
+#define SW_R2Y_CSC_MODE(x)		HIWORD_UPDATE(x, 7, 6)
 #define SW_R2Y_EN(x)			HIWORD_UPDATE(x, 4, 4)
 #define SW_Y2R_EN(x)			HIWORD_UPDATE(x, 0, 0)
 #define GRF_LVDS_TX_CON			0x003c

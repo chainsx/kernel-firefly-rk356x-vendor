@@ -942,10 +942,12 @@ static void rk628_csi_set_csi(struct v4l2_subdev *sd)
 				SW_YUV2VYU_SWP(1) |
 				SW_R2Y_EN(0));
 	} else {
-		/* rgb data: cfg SW_R2Y_EN */
-		rk628_i2c_write(csi->rk628, GRF_CSC_CTRL_CON,
-				SW_YUV2VYU_SWP(0) |
-				SW_R2Y_EN(1));
+		/* RK628D mode 2 produces full-range BT.601 for JPEG/H.264. */
+		u32 csc = SW_YUV2VYU_SWP(0) | SW_R2Y_EN(1);
+
+		if (device_property_read_bool(csi->dev, "rockchip,rgb-to-yuv-full-range"))
+			csc |= SW_R2Y_CSC_MODE(2);
+		rk628_i2c_write(csi->rk628, GRF_CSC_CTRL_CON, csc);
 	}
 
 	/* if avi packet is not stable, reset ctrl*/

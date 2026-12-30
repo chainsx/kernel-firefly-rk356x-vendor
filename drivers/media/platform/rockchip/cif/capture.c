@@ -3618,7 +3618,17 @@ static int rkcif_csi_channel_set(struct rkcif_stream *stream,
 		else
 			val &= ~CSI_ENABLE_MIPI_COMPACT;
 
-		if (stream->cifdev->chip_id >= CHIP_RK3568_CIF)
+		/*
+		 * RK3568 packs 4:2:2 via RAW8. In this mode the CSI order
+		 * bits can swap the bytes of each incoming UYVY word for
+		 * YUYV DMA. Leave the bridge bus code and NV formats alone.
+		 */
+		if (dev->chip_id == CHIP_RK3568_CIF &&
+		    stream->cif_fmt_in->mbus_code == MEDIA_BUS_FMT_UYVY8_2X8 &&
+		    stream->cif_fmt_out->fourcc == V4L2_PIX_FMT_YUYV &&
+		    device_property_read_bool(dev->dev, "pikvm,rk628"))
+			val |= CSI_YUV_INPUT_ORDER_YUYV;
+		else if (dev->chip_id >= CHIP_RK3568_CIF)
 			val |= stream->cif_fmt_in->csi_yuv_order;
 	} else if (mbus_type == V4L2_MBUS_CCP2) {
 		rkcif_csi_set_lvds_sav_eav(stream, channel);

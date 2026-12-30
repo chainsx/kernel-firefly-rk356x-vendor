@@ -28,6 +28,10 @@
 	rockchip,io-domain = <&pmu_io_domains>;
 };
 
+&rk628_csi_v4l2 {
+	rockchip,rgb-to-yuv-full-range;
+};
+
 &route_hdmi {
     status = "okay";
     connect = <&vp0_out_hdmi>;
